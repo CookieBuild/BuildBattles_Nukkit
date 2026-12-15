@@ -23,6 +23,9 @@ maps:
       - [101.5, 5.5, 70.5, 0.0]
 
 game:
+  # control = current delay, balanced = paired Paris weekday/hour slots, fast = 8s test.
+  # Read once when a new queue opens. Unknown values fall back to control.
+  solo-start-experiment: control
   # Build phase of a match that starts with two or more builders.
   build-seconds: 300
   # Build phase of a match that starts with a single builder.

@@ -44,6 +44,9 @@ public final class BuildResultRanking {
                         .thenComparingInt(Score::plot))
                 .toList();
 
+        // Each of the two builders must actually rate the other's plot. Outside
+        // votes (including a spectator or a duplicate) cannot decide a duel.
+        boolean insufficient = insufficientDuel(owners, ledger, forfeitedPlayers);
         List<Entry> entries = new ArrayList<>();
         int placement = 0;
         Score previous = null;
@@ -52,11 +55,12 @@ public final class BuildResultRanking {
             if (previous == null || !sameRank(previous, score)) {
                 placement = index + 1;
             }
-            entries.add(new Entry(score.plot(), score.playerId(), placement, score.points(), score.votes(),
+            entries.add(new Entry(score.plot(), score.playerId(), insufficient ? 0 : placement, score.points(), score.votes(),
                     score.average(), score.forfeited()));
             previous = score;
         }
 
+        if (insufficient) return new Result(entries, Set.of(), null);
         Score leader = scores.stream().filter(Score::eligible).findFirst().orElse(null);
         Set<UUID> winners = new LinkedHashSet<>();
         if (leader != null) {
@@ -64,6 +68,13 @@ public final class BuildResultRanking {
                     .map(Score::playerId).forEach(winners::add);
         }
         return new Result(entries, winners, leader == null ? null : leader.plot());
+    }
+
+    static boolean insufficientDuel(Map<Integer, UUID> owners, VoteLedger ledger, Set<UUID> forfeits) {
+        if (owners.size() != 2 || !forfeits.isEmpty()) return false;
+        return owners.entrySet().stream().anyMatch(plot -> owners.values().stream()
+                .filter(peer -> !peer.equals(plot.getValue()))
+                .anyMatch(peer -> !ledger.votesFor(plot.getKey()).containsKey(peer)));
     }
 
     private static boolean sameRank(Score left, Score right) {

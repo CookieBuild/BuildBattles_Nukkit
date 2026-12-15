@@ -32,9 +32,31 @@ public final class PostgresBuildGalleryRepository {
         }
     }
 
-    public Inserted insert(BuildRow row, Supplier<String> shortCodes) {
+    /** Public code is never fetched for a private or moderated build. */
+    public record Recent(String themeName, int blocks, String code) { }
+
+    public java.util.List<Recent> recent(UUID playerId) {
         return SqlTransactionExecutor.inTransaction(connection -> {
-            String status = GalleryCapturePolicy.status(optOut(connection, row.playerId()));
+            try (PreparedStatement query = connection.prepareStatement("""
+                    select theme_name, block_count,
+                           case when status = 'published' then short_code end
+                      from buildbattle_builds
+                     where player_id = ? and status in ('published', 'private')
+                     order by created_at desc, id desc limit 5
+                    """)) {
+                query.setObject(1, playerId);
+                try (ResultSet rows = query.executeQuery()) {
+                    var items = new java.util.ArrayList<Recent>();
+                    while (rows.next()) items.add(new Recent(rows.getString(1), rows.getInt(2), rows.getString(3)));
+                    return java.util.List.copyOf(items);
+                }
+            }
+        });
+    }
+
+    public Inserted insert(BuildRow row, Supplier<String> shortCodes, boolean privateOnly) {
+        return SqlTransactionExecutor.inTransaction(connection -> {
+            String status = GalleryCapturePolicy.status(privateOnly || optOut(connection, row.playerId()));
             for (int attempt = 0; attempt < SHORT_CODE_ATTEMPTS; attempt++) {
                 String code = shortCodes.get();
                 try (PreparedStatement insert = connection.prepareStatement("""
@@ -122,10 +144,10 @@ public final class PostgresBuildGalleryRepository {
 
     private static boolean optOut(Connection connection, UUID playerId) throws SQLException {
         try (PreparedStatement select = connection.prepareStatement(
-                "select gallery_opt_out from buildbattle_gallery_settings where player_id = ?")) {
+                "select gallery_opt_out from buildbattle_gallery_settings where player_id = ? for update")) {
             select.setObject(1, playerId);
             try (ResultSet rows = select.executeQuery()) {
-                return rows.next() && rows.getBoolean(1);
+                return !rows.next() || rows.getBoolean(1);
             }
         }
     }

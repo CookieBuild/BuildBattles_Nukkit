@@ -65,6 +65,6 @@ class BuildBattlesLowPopulationContractTest {
         }
         ResourceBundle french = ResourceBundle.getBundle("buildbattles_messages", Locale.FRENCH,
                 BuildBattlesLowPopulationContractTest.class.getClassLoader(), NO_FALLBACK);
-        assertEquals("Ta construction est enregistrée !", french.getString("bb.solo.title"));
+        assertEquals("Construction terminée", french.getString("bb.solo.title"));
     }
 }

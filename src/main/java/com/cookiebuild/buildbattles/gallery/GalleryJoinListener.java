@@ -28,9 +28,15 @@ public final class GalleryJoinListener implements Listener {
         this.gallery = gallery;
     }
 
+    @EventHandler
+    public void onQuit(org.bukkit.event.player.PlayerQuitEvent event) {
+        gallery.forget(event.getPlayer().getUniqueId());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        if (gallery.enabled()) gallery.readOptOut(playerId, ignored -> { });
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
             Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) return;

@@ -27,6 +27,9 @@ import com.cookiebuild.buildbattles.game.FloorMaterialResolver;
 import com.cookiebuild.buildbattles.gallery.BuildGalleryService;
 import com.cookiebuild.buildbattles.gallery.GalleryCapturePolicy;
 import com.cookiebuild.buildbattles.gallery.GalleryJoinListener;
+import com.cookiebuild.buildbattles.ui.BuildBattlesBedrockForms;
+import net.kyori.adventure.text.event.ClickEvent;
+import com.cookiebuild.cookiedough.ui.BedrockFormSupport;
 import com.cookiebuild.buildbattles.map.MapManager;
 import com.cookiebuild.buildbattles.security.BuildSafetyPolicy;
 import com.cookiebuild.cookiedough.CookieDough;
@@ -298,21 +301,68 @@ public final class BuildBattles extends JavaPlugin {
         });
     }
 
-    /** {@code /bb galerie [on|off]} (alias {@code /buildbattles gallery}). */
-    private void handleGalleryCommand(Player player, String[] args) {
-        UUID playerId = player.getUniqueId();
-        if (args.length < 2) {
-            gallery.readOptOut(playerId, optOut -> {
-                Player online = getServer().getPlayer(playerId);
-                if (online == null) return;
-                if (optOut == null) {
-                    online.sendMessage(Component.text(message(online, "bb.gallery.unavailable"), NamedTextColor.RED));
-                    return;
+    /** The choice applies to future captures. Only an explicit public action opts in. */
+    public void showGalleryChoice(Player player, java.util.function.BooleanSupplier valid) {
+        if (!gallery.enabled()) return;
+        UUID id = player.getUniqueId();
+        presentChoice(player, valid, gallery.beginBuild(id));
+    }
+
+    private void presentChoice(Player player, java.util.function.BooleanSupplier valid, boolean optedOut) {
+        String status = message(player, optedOut ? "bb.gallery.status.off" : "bb.gallery.status.on");
+        String notice = message(player, "bb.gallery.consent");
+        if (BuildBattlesBedrockForms.openVisibility(player, status + "\n" + notice, off -> {
+            if (valid.getAsBoolean()) changeVisibility(player, off);
+        })) return;
+        Component prompt = Component.text(status + " · " + notice, NamedTextColor.GRAY);
+        if (BedrockFormSupport.isBedrock(player)) {
+            prompt = prompt.append(Component.text(" " + message(player, "bb.gallery.usage"), NamedTextColor.AQUA));
+        } else {
+            prompt = prompt.append(Component.text(" [" + message(player, "bb.gallery.choose_public") + "]",
+                            NamedTextColor.GREEN).clickEvent(ClickEvent.runCommand("/bb galerie on")))
+                    .append(Component.text(" [" + message(player, "bb.gallery.choose_private") + "]",
+                            NamedTextColor.YELLOW).clickEvent(ClickEvent.runCommand("/bb galerie off")));
+        }
+        player.sendMessage(prompt);
+    }
+
+    private void showRecent(Player player) {
+        UUID id = player.getUniqueId();
+        gallery.recent(id, builds -> {
+            if (!player.isOnline()) return;
+            if (builds == null) {
+                player.sendMessage(message(player, "bb.gallery.unavailable"));
+                return;
+            }
+            String title = message(player, builds.isEmpty() ? "bb.gallery.empty" : "bb.gallery.recent");
+            player.sendMessage(Component.text(title, NamedTextColor.GOLD));
+            for (var build : builds) {
+                Component line = Component.text(build.themeName() + " · " + build.blocks() + " · ", NamedTextColor.GRAY);
+                if (build.code() == null || gallery.hidden(id)) {
+                    line = line.append(Component.text(message(player, "bb.gallery.private"), NamedTextColor.YELLOW));
+                } else {
+                    String url = GalleryCapturePolicy.shareUrl(gallery.host(), build.code());
+                    Component link = Component.text(url, NamedTextColor.AQUA);
+                    if (!BedrockFormSupport.isBedrock(player)) link = link.clickEvent(ClickEvent.openUrl("https://" + url));
+                    line = line.append(link);
                 }
-                online.sendMessage(Component.text(message(online, optOut ? "bb.gallery.status.off"
-                        : "bb.gallery.status.on"), NamedTextColor.YELLOW));
-                online.sendMessage(Component.text(message(online, "bb.gallery.usage"), NamedTextColor.GRAY));
+                player.sendMessage(line);
+            }
+            player.sendMessage(Component.text(message(player, "bb.gallery.usage"), NamedTextColor.GRAY));
+        });
+    }
+
+    private void handleGalleryCommand(Player player, String[] args) {
+        if (args.length < 2) {
+            gallery.readOptOut(player.getUniqueId(), optedOut -> {
+                if (!player.isOnline()) return;
+                if (optedOut == null) player.sendMessage(message(player, "bb.gallery.unavailable"));
+                else presentChoice(player, () -> true, optedOut);
             });
+            return;
+        }
+        if ("list".equalsIgnoreCase(args[1]) || "mes".equalsIgnoreCase(args[1])) {
+            showRecent(player);
             return;
         }
         String choice = args[1].toLowerCase(Locale.ROOT);
@@ -323,6 +373,11 @@ public final class BuildBattles extends JavaPlugin {
             player.sendMessage(Component.text(message(player, "bb.gallery.usage"), NamedTextColor.RED));
             return;
         }
+        changeVisibility(player, optOut);
+    }
+
+    private void changeVisibility(Player player, boolean optOut) {
+        UUID playerId = player.getUniqueId();
         gallery.setOptOut(playerId, optOut, result -> {
             Player online = getServer().getPlayer(playerId);
             if (online == null) return;

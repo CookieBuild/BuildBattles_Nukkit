@@ -79,10 +79,13 @@ class BuildBattlesSoloFlowContractTest {
     void theSoloEndScreenOnlyPromisesTheGalleryForPublishedBuilds() throws Exception {
         String source = source();
         String ending = section(source, "private void finishWithoutJudging");
-        assertTrue(ending.contains("!galleryOptedOut.contains(player.getUniqueId())"));
+        assertFalse(ending.contains("bb.solo.gallery_subtitle"));
+        assertTrue(ending.contains("captureBuilds("));
         assertFalse(ending.contains("bb.solo.gallery_message"), "the publish notice waits for the stored row");
         String announce = section(source, "private void announceGalleryBuild");
-        assertTrue(announce.indexOf("saved.published()") < announce.indexOf("bb.solo.gallery_message"));
+        assertTrue(announce.contains("galleryNotified.add(owner)"));
+        assertTrue(announce.indexOf("saved.published()") < announce.indexOf("bb.gallery.link"));
+        assertTrue(announce.indexOf("case PUBLIC") < announce.indexOf("bb.gallery.link"));
     }
 
     @Test

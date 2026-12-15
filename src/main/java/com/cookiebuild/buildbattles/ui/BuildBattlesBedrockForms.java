@@ -86,6 +86,30 @@ public final class BuildBattlesBedrockForms {
         return sent;
     }
 
+    public static boolean openVisibility(Player player, String content, Consumer<Boolean> choose) {
+        if (!BedrockFormSupport.isBedrock(player)) return false;
+        BuildBattles plugin = BuildBattles.getInstance();
+        if (plugin == null || !plugin.isEnabled()) return false;
+        String scope = "buildbattles:visibility";
+        UUID nonce = SESSIONS.issue(player.getUniqueId(), scope);
+        SimpleForm.Builder form = SimpleForm.builder()
+                .title(BuildBattles.message(player, "bb.gallery.title")).content(content)
+                .button(BuildBattles.message(player, "bb.gallery.choose_public"))
+                .button(BuildBattles.message(player, "bb.gallery.choose_private"))
+                .button(BuildBattles.message(player, "bb.form.close"));
+        form.validResultHandler(response -> {
+            int index = response.clickedButtonId();
+            MainThreadPlayerAction.dispatch(plugin, player, () -> {
+                if (SESSIONS.consume(player.getUniqueId(), nonce, scope)
+                        && (index == 0 || index == 1)) choose.accept(index == 1);
+            });
+        });
+        form.closedOrInvalidResultHandler(() -> SESSIONS.invalidate(player.getUniqueId(), nonce, scope));
+        boolean sent = BedrockFormSupport.send(player, form.build());
+        if (!sent) SESSIONS.invalidate(player.getUniqueId(), nonce, scope);
+        return sent;
+    }
+
     public static boolean openRating(Player player, IntConsumer voteHandler) {
         if (!BedrockFormSupport.isBedrock(player)) return false;
         BuildBattles plugin = BuildBattles.getInstance();

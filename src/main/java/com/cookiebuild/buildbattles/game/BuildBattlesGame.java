@@ -104,9 +104,10 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
     private final Map<UUID, Long> disconnectedAt = new HashMap<>();
     private final Set<UUID> forfeited = new LinkedHashSet<>();
     private final Map<UUID, Long> lastFloorChange = new HashMap<>();
-    /** Builders who chose /bb galerie off (read asynchronously at start): their end screen stays private. */
-    private final Set<UUID> galleryOptedOut = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /** Waiters whose transfer to a running match failed once: never retried every second. */
+    /** Only the first authoritative gallery callback can report this plot. */
+    private final Set<UUID> galleryNotified = new HashSet<>();
+    private SoloStartExperiment queueAssignment;
+    /** A waiter whose transfer failed stays in this arena. */
     private final Set<UUID> routeFailed = new HashSet<>();
     private final List<BukkitTask> floorTasks = new ArrayList<>();
     private final Object matchPersistenceLock = new Object();
@@ -178,13 +179,21 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
 
     @Override
     public synchronized boolean addPlayer(CookiePlayer cookiePlayer) {
-        if (phase != BuildPhase.WAITING || !super.addPlayer(cookiePlayer)) return false;
+        if (phase != BuildPhase.WAITING) return false;
+        if (getPlayerCount() == 0) {
+            queueAssignment = SoloStartExperiment.at(java.time.Instant.now(),
+                    BuildBattles.getInstance().getConfig().getString("game.solo-start-experiment", "control"));
+        }
+        if (!super.addPlayer(cookiePlayer)) return false;
         UUID id = cookiePlayer.getPlayer().getUniqueId();
         participants.add(id);
         activePlayers.put(id, cookiePlayer);
         stats.register(id);
         try {
             prepareWaitingPlayer(cookiePlayer);
+            FunnelTelemetry.record(cookiePlayer.getPlayer(), FunnelTelemetry.Event.BB_QUEUE_ASSIGNED,
+                    "arm=" + queueAssignment.arm() + " slot=" + queueAssignment.slot()
+                            + " online=" + Bukkit.getOnlinePlayers().size() + " position=" + getPlayerCount());
             return true;
         } catch (RuntimeException error) {
             themeBallot.withdraw(id);
@@ -233,9 +242,9 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                         TextDecoration.BOLD),
                 Component.text(BuildBattles.message(player, "bb.waiting.subtitle"), NamedTextColor.YELLOW),
                 Title.Times.times(Duration.ofMillis(250), Duration.ofSeconds(3), Duration.ofMillis(500))));
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.waiting.area"), NamedTextColor.AQUA));
-        player.sendMessage(themePrompt(player));
-        player.sendMessage(durationPrompt(player));
+        if (!BedrockFormSupport.isBedrock(player)) {
+            player.sendMessage(themePrompt(player).append(Component.text(" · ")).append(durationPrompt(player)));
+        }
         // Bedrock shows one form at a time: the build-time form follows a theme vote.
         BuildBattlesBedrockForms.openTheme(player, themeBallot.candidates(),
                 candidate -> BuildBattles.seasonTag(player, candidate, seasonOf(candidate)), theme -> {
@@ -314,7 +323,6 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
             UUID id = cookiePlayer.getPlayer().getUniqueId();
             plotByPlayer.put(id, plot);
             playerByPlot.put(plot, id);
-            prefetchGalleryChoice(id);
             plot++;
         }
         voteLedger = new VoteLedger(playerByPlot);
@@ -328,13 +336,8 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         activePlayers.values().forEach(player -> player.getPlayer().showTitle(Title.title(
                 Component.text(BuildBattles.themeName(player.getPlayer(), theme),
                         NamedTextColor.GOLD, TextDecoration.BOLD),
-                Component.text(BuildBattles.message(player.getPlayer(), "bb.build.start"), NamedTextColor.GREEN))));
-        String howTo = startingPlayers == 1 ? "bb.howto.solo" : "bb.howto";
-        activePlayers.values().forEach(player -> player.getPlayer().sendMessage(Component.text(
-                BuildBattles.message(player.getPlayer(), howTo), NamedTextColor.AQUA)));
-        String buildTime = formatSeconds(buildDurationSeconds);
-        activePlayers.values().forEach(player -> player.getPlayer().sendMessage(Component.text(
-                BuildBattles.message(player.getPlayer(), "bb.duration.chosen", buildTime), NamedTextColor.GOLD)));
+                Component.text(BuildBattles.message(player.getPlayer(), "bb.duration.chosen",
+                        formatSeconds(buildDurationSeconds)), NamedTextColor.GREEN))));
         long finishedAt = System.nanoTime();
         BuildBattles.getInstance().getLogger().info("BuildBattles match start timing: game=" + getGameId()
                 + " roster_ms=" + elapsedMillis(startedAt, rosterReadyAt)
@@ -417,8 +420,9 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         player.setAllowFlight(true);
         if (teleport) teleportPlayerSafely(player, map.template().plotCenter(map.world(), plot));
         BuildBattles.givePaletteShortcut(player);
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.floor.hint"), NamedTextColor.YELLOW));
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.build.palette"), NamedTextColor.AQUA));
+        BuildBattlesBedrockForms.invalidate(player);
+        BuildBattles.getInstance().showGalleryChoice(player, () -> phase == BuildPhase.BUILDING
+                && isActive(player.getUniqueId()));
     }
 
     @Override
@@ -476,7 +480,13 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                                 waiting.morePlayersNeeded());
                 player.sendActionBar(Component.text(status, waiting.isCountingDown()
                         ? NamedTextColor.GREEN : NamedTextColor.YELLOW));
-            } else {
+            } else if (phase == BuildPhase.BUILDING) {
+                int count = currentGalleryProgress(player.getUniqueId());
+                String detail = count < 0 ? BuildBattles.message(player, "bb.gallery.loading")
+                        : BuildBattles.message(player, "bb.gallery.progress", count, GalleryCapturePolicy.MIN_BUILT_BLOCKS);
+                player.sendActionBar(Component.text(formatSeconds(remaining) + " · " + detail,
+                        NamedTextColor.YELLOW));
+            } else if (phase == BuildPhase.JUDGING) {
                 player.sendActionBar(Component.text(BuildBattles.message(player, "bb.status.play",
                                 BuildBattles.themeName(player, theme), phaseName, formatSeconds(remaining)),
                         NamedTextColor.YELLOW));
@@ -501,16 +511,35 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
     private String scoreboardFooter(Player player) {
         return switch (phase) {
             case WAITING -> "§b" + BuildBattles.message(player, "bb.waiting.area_short");
-            case BUILDING -> "§7" + BuildBattles.message(player, "bb.scoreboard.floor_hint");
+            case BUILDING -> stats.snapshot(player.getUniqueId()).blocksPlaced() == 0
+                    ? "§b" + BuildBattles.message(player, "bb.build.first") : " ";
             case JUDGING -> judgingPlot >= 0 ? "§6" + BuildBattles.message(player, "bb.scoreboard.plot",
                     judgingPlot + 1, playerByPlot.size()) : " ";
             case RESULTS, FINISHED -> " ";
         };
     }
 
+    @Override protected boolean ownsWaitingDisplay() { return true; }
+
+    @Override protected int fixedSoloDeadlineSeconds() {
+        return queueAssignment != null && queueAssignment.fast() ? 8 : -1;
+    }
+
     @Override
     protected int soloStartAfterSeconds() {
-        return SOLO_START_AFTER_SECONDS;
+        return fixedSoloDeadlineSeconds() >= 0 ? 0 : SOLO_START_AFTER_SECONDS;
+    }
+
+    @Override public int lateJoinRemainingSeconds() {
+        return acceptsLateJoin() ? Math.max(0, lateJoinWindow - phaseSeconds) : 0;
+    }
+
+    /** Bounded scan once per game second, stopping at the threshold. No chunk loads.
+     * Using the capture predicate also covers fluids, multi-block items and removals. */
+    private int currentGalleryProgress(UUID owner) {
+        Integer plot = plotByPlayer.get(owner);
+        if (plot == null) return -1;
+        return GalleryProgress.count(map.template().bounds(plot), map.world());
     }
 
     private static String formatSeconds(int seconds) {
@@ -651,7 +680,7 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
             case FORFEIT_PARTICIPATION -> "bb.forfeit.finished";
             default -> "bb.solo";
         };
-        GalleryCapture gallery = captureBuilds(GalleryCapturePolicy.outcomeOf(outcome), placements);
+        captureBuilds(GalleryCapturePolicy.outcomeOf(outcome), placements);
         for (CookiePlayer cookiePlayer : activePlayers.values()) {
             Player player = cookiePlayer.getPlayer();
             if (!player.isOnline()) continue;
@@ -663,19 +692,11 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
             player.setFlying(true);
             Integer plot = plotByPlayer.get(player.getUniqueId());
             if (plot != null) player.teleport(map.template().judgingLocation(map.world(), plot));
-            boolean galleryBound = outcome == ShortHandedMatchPolicy.Outcome.SOLO_RESULT
-                    && gallery.captured().contains(player.getUniqueId())
-                    && !galleryOptedOut.contains(player.getUniqueId());
             player.showTitle(Title.title(
                     Component.text(BuildBattles.message(player, prefix + ".title"),
                             victory ? NamedTextColor.GOLD : NamedTextColor.AQUA, TextDecoration.BOLD),
-                    Component.text(BuildBattles.message(player, galleryBound
-                            ? "bb.solo.gallery_subtitle" : prefix + ".subtitle"), NamedTextColor.GRAY),
+                    Component.text(BuildBattles.message(player, prefix + ".subtitle"), NamedTextColor.GRAY),
                     Title.Times.times(Duration.ofMillis(300), Duration.ofSeconds(4), Duration.ofMillis(500))));
-            if (gallery.tooSmall().contains(player.getUniqueId())) {
-                player.sendMessage(Component.text(BuildBattles.message(player, "bb.gallery.too_small",
-                        GalleryCapturePolicy.MIN_BUILT_BLOCKS), NamedTextColor.GRAY));
-            }
             recordMatchCompleted(player);
         }
         BuildBattles.getInstance().getLogger().info("BuildBattles match " + getGameId()
@@ -689,7 +710,8 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         judgingPlot = -1;
         BuildResultRanking.Result result = BuildResultRanking.calculate(playerByPlot, voteLedger, forfeited);
         Map<UUID, Integer> placements = new HashMap<>();
-        result.entries().forEach(entry -> placements.put(entry.playerId(), entry.placement()));
+        result.entries().stream().filter(entry -> entry.placement() > 0)
+                .forEach(entry -> placements.put(entry.playerId(), entry.placement()));
         Set<UUID> winners = result.winners();
         captureBuilds(GalleryCapturePolicy.Outcome.JUDGED, placements);
         Integer bestEligiblePlot = result.winningPlot();
@@ -708,13 +730,21 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                     Component.text(resultSummary(player, result),
                             NamedTextColor.GRAY),
                     Title.Times.times(Duration.ofMillis(300), Duration.ofSeconds(3), Duration.ofMillis(500))));
+            FunnelTelemetry.record(player, FunnelTelemetry.Event.BB_VOTE_RESULT,
+                    "builders=" + playerByPlot.size() + " reciprocal_missing=" + insufficientDuel()
+                            + " won=" + won + " winners=" + winners.size());
             sendRanking(player, result);
             recordMatchCompleted(player);
         }
         persistOutcome(winners, placements, false, true);
     }
 
+    private boolean insufficientDuel() {
+        return BuildResultRanking.insufficientDuel(playerByPlot, voteLedger, forfeited);
+    }
+
     private String resultSummary(Player player, BuildResultRanking.Result result) {
+        if (insufficientDuel()) return BuildBattles.message(player, "bb.result.insufficient");
         if (result.winners().isEmpty()) {
             return BuildBattles.message(player, "bb.result.no_votes");
         }
@@ -722,23 +752,24 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                 .collect(java.util.stream.Collectors.toMap(BuildResultRanking.Entry::playerId, entry -> entry));
         String summary = result.winners().stream().map(playerId -> {
             BuildResultRanking.Entry entry = entriesByPlayer.get(playerId);
-            return BuildBattles.message(player, "bb.result.summary", playerName(playerId), entry.points(),
-                    entry.votes(), formatRating(entry.average()));
+            return playerName(playerId) + " · " + formatRating(entry.average()) + "/5";
         }).collect(java.util.stream.Collectors.joining(", "));
         return BuildBattles.message(player, result.winners().size() == 1 ? "bb.result.winner" : "bb.result.tie",
                 summary);
     }
 
     private void sendRanking(Player player, BuildResultRanking.Result result) {
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.result.ranking"), NamedTextColor.GOLD,
-                TextDecoration.BOLD));
         for (BuildResultRanking.Entry entry : result.entries()) {
             String status = entry.forfeited() ? BuildBattles.message(player, "bb.result.forfeit") : "";
-            NamedTextColor color = entry.placement() == 1 && !entry.forfeited()
-                    ? NamedTextColor.GOLD : NamedTextColor.GRAY;
-            player.sendMessage(Component.text(BuildBattles.message(player, "bb.result.rank_line",
-                    entry.placement(), playerName(entry.playerId()), entry.points(), entry.votes(),
-                    formatRating(entry.average()), status), color));
+            String label = (entry.placement() > 0 ? "#" + entry.placement() + " " : "")
+                    + playerName(entry.playerId()) + " · ";
+            String detail = entry.votes() == 0 ? BuildBattles.message(player, "bb.result.unrated")
+                    : BuildBattles.message(player, entry.points() == 1 ? "bb.result.point" : "bb.result.points",
+                            entry.points()) + " · "
+                            + BuildBattles.message(player, entry.votes() == 1 ? "bb.result.vote" : "bb.result.votes",
+                                    entry.votes()) + " · " + formatRating(entry.average()) + "/5";
+            player.sendMessage(Component.text(label + detail + " " + status,
+                    result.winners().contains(entry.playerId()) ? NamedTextColor.GOLD : NamedTextColor.GRAY));
         }
     }
 
@@ -977,7 +1008,13 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                 destination.getX(), destination.getY(), destination.getZ());
     }
 
-    public void recordPlaced(Player player) { stats.placed(player.getUniqueId()); }
+    public void recordPlaced(Player player) {
+        if (stats.snapshot(player.getUniqueId()).blocksPlaced() == 0) {
+            FunnelTelemetry.record(player, FunnelTelemetry.Event.BB_FIRST_BLOCK,
+                    "seconds=" + phaseSeconds + " builders=" + remainingBuilders());
+        }
+        stats.placed(player.getUniqueId());
+    }
     public void recordBroken(Player player) { stats.broken(player.getUniqueId()); }
 
     public FloorChangeResult changeFloor(Player player, Material material) {
@@ -1187,22 +1224,23 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         int buildersBefore = remainingBuilders();
         plotByPlayer.put(id, plot);
         playerByPlot.put(plot, id);
-        prefetchGalleryChoice(id);
         voteLedger = new VoteLedger(playerByPlot); // still building: no vote has been cast yet
         participants.add(id);
         activePlayers.put(id, cookiePlayer);
         stats.register(id);
         int previousBuildSeconds = buildSeconds();
         buildDurationSeconds = LateJoinPolicy.buildSecondsAfterLateJoin(previousBuildSeconds, phaseSeconds,
-                BuildBattles.getInstance().getConfig().getInt("game.late-join-min-build-seconds",
-                        LateJoinPolicy.DEFAULT_MIN_NEWCOMER_SECONDS));
+                Math.max(LateJoinPolicy.DEFAULT_MIN_NEWCOMER_SECONDS,
+                        BuildBattles.getInstance().getConfig().getInt("game.late-join-min-build-seconds",
+                                LateJoinPolicy.DEFAULT_MIN_NEWCOMER_SECONDS)));
         prepareBuilder(cookiePlayer, plot, false);
         String remaining = formatSeconds(buildSeconds() - phaseSeconds);
         player.showTitle(Title.title(
                 Component.text(BuildBattles.themeName(player, theme), NamedTextColor.GOLD, TextDecoration.BOLD),
                 Component.text(BuildBattles.message(player, "bb.late_join.subtitle", remaining),
                         NamedTextColor.GREEN)));
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.howto"), NamedTextColor.AQUA));
+        FunnelTelemetry.record(player, FunnelTelemetry.Event.BB_LATE_JOIN,
+                "seconds=" + phaseSeconds + " remaining=" + (buildSeconds() - phaseSeconds));
         for (CookiePlayer other : activePlayers.values()) {
             if (other.getPlayer().getUniqueId().equals(id) || !other.getPlayer().isOnline()) continue;
             other.getPlayer().sendMessage(Component.text(BuildBattles.message(other.getPlayer(),
@@ -1258,32 +1296,11 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         }
     }
 
-    private record GalleryCapture(Set<UUID> captured, Set<UUID> tooSmall) {
-        private static final GalleryCapture NONE = new GalleryCapture(Set.of(), Set.of());
-    }
-
-    /**
-     * Snapshots every builder plot for the public gallery. Reads run on the
-     * server thread, one bounded pass per plot; the database write is
-     * asynchronous and can never fail the match.
-     */
-    /** Reads /bb galerie off asynchronously so the end screen never promises a private build to the gallery. */
-    private void prefetchGalleryChoice(UUID playerId) {
+    /** End titles describe the game only. A single authoritative callback handles each creation. */
+    private void captureBuilds(GalleryCapturePolicy.Outcome outcome, Map<UUID, Integer> placements) {
         BuildGalleryService gallery = BuildBattles.gallery();
-        if (gallery == null || !gallery.enabled() || playerId == null) return;
-        gallery.readOptOut(playerId, optedOut -> {
-            if (Boolean.TRUE.equals(optedOut)) galleryOptedOut.add(playerId);
-        });
-    }
-
-    private GalleryCapture captureBuilds(GalleryCapturePolicy.Outcome outcome, Map<UUID, Integer> placements) {
-        BuildGalleryService gallery = BuildBattles.gallery();
-        if (gallery == null || !gallery.enabled() || outcome == null || playerByPlot.isEmpty()) {
-            return GalleryCapture.NONE;
-        }
+        if (gallery == null || !gallery.enabled() || outcome == null || playerByPlot.isEmpty()) return;
         long startedAt = System.nanoTime();
-        Set<UUID> captured = new HashSet<>();
-        Set<UUID> tooSmall = new HashSet<>();
         BuildGalleryService.MatchContext context = new BuildGalleryService.MatchContext(
                 () -> {
                     Match persisted = match;
@@ -1293,49 +1310,55 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
                 playerByPlot.size());
         for (Map.Entry<Integer, UUID> entry : new ArrayList<>(playerByPlot.entrySet())) {
             UUID owner = entry.getValue();
-            Integer placement = placements.get(owner);
             try {
-                BuildGalleryService.CapturedPlot plot = gallery.captureWhenLoaded(map.world(),
-                        map.template().bounds(entry.getKey()), owner,
-                        snapshot -> gallery.submit(snapshot, context, placement,
-                                saved -> announceGalleryBuild(gallery, owner, saved,
-                                        outcome == GalleryCapturePolicy.Outcome.SOLO)));
-                if (plot != null) (plot.eligible() ? captured : tooSmall).add(owner);
+                gallery.captureWhenLoaded(map.world(), map.template().bounds(entry.getKey()), owner,
+                        snapshot -> {
+                            if (!snapshot.eligible()) {
+                                announceGalleryBuild(gallery, owner, snapshot.blockCount(), null);
+                                return;
+                            }
+                            gallery.submit(snapshot, context, placements.get(owner),
+                                    saved -> announceGalleryBuild(gallery, owner, snapshot.blockCount(), saved),
+                                    () -> announceGalleryBuild(gallery, owner, snapshot.blockCount(), null));
+                        }, () -> announceGalleryBuild(gallery, owner, -1, null));
             } catch (RuntimeException error) {
                 BuildBattles.getInstance().getLogger().warning("Gallery capture skipped for plot "
                         + entry.getKey() + ": " + PostgresBuildGalleryRepository.rootMessage(error));
+                announceGalleryBuild(gallery, owner, -1, null);
             }
         }
         BuildBattles.getInstance().getLogger().info("BuildBattles gallery capture: game=" + getGameId()
-                + " outcome=" + outcome.column() + " plots=" + playerByPlot.size() + " eligible=" + captured.size()
+                + " outcome=" + outcome.column() + " plots=" + playerByPlot.size()
                 + " capture_ms=" + elapsedMillis(startedAt, System.nanoTime()));
-        return new GalleryCapture(Set.copyOf(captured), Set.copyOf(tooSmall));
     }
 
-    /**
-     * Runs once the row is stored: the "published in the gallery" notice is
-     * sent only now, so an opted-out or failed capture never claims it.
-     */
-    private void announceGalleryBuild(BuildGalleryService gallery, UUID owner,
-            PostgresBuildGalleryRepository.Inserted saved, boolean solo) {
+    private void announceGalleryBuild(BuildGalleryService gallery, UUID owner, int blocks,
+            PostgresBuildGalleryRepository.Inserted saved) {
+        if (!galleryNotified.add(owner)) return;
+        var status = GalleryCapturePolicy.result(blocks, saved != null,
+                saved != null && saved.published() && !gallery.hidden(owner));
+        FunnelTelemetry.record(owner, FunnelTelemetry.Event.BB_GALLERY_RESULT,
+                "status=" + status.name().toLowerCase(java.util.Locale.ROOT) + " blocks=" + blocks);
         Player player = Bukkit.getPlayer(owner);
         if (player == null || !player.isOnline()) return;
-        if (!saved.published()) {
-            player.sendMessage(Component.text(BuildBattles.message(player, "bb.gallery.saved_private"),
-                    NamedTextColor.GRAY));
-            return;
+        switch (status) {
+            case FAILED -> player.sendMessage(Component.text(
+                    BuildBattles.message(player, "bb.gallery.failed"), NamedTextColor.RED));
+            case SMALL -> player.sendMessage(Component.text(BuildBattles.message(player,
+                    blocks == GalleryCapturePolicy.MIN_BUILT_BLOCKS - 1
+                            ? "bb.gallery.missing_one" : "bb.gallery.missing",
+                    blocks, GalleryCapturePolicy.MIN_BUILT_BLOCKS,
+                    GalleryCapturePolicy.MIN_BUILT_BLOCKS - blocks), NamedTextColor.GRAY));
+            case PRIVATE -> player.sendMessage(Component.text(
+                    BuildBattles.message(player, "bb.gallery.saved_private"), NamedTextColor.GRAY));
+            case PUBLIC -> {
+                String url = GalleryCapturePolicy.shareUrl(gallery.host(), saved.shortCode());
+                Component link = Component.text(BuildBattles.message(player, "bb.gallery.link", url),
+                        NamedTextColor.GOLD);
+                if (!BedrockFormSupport.isBedrock(player)) link = link.clickEvent(ClickEvent.openUrl("https://" + url));
+                player.sendMessage(link);
+            }
         }
-        if (solo) {
-            player.sendMessage(Component.text(BuildBattles.message(player, "bb.solo.gallery_message"),
-                    NamedTextColor.AQUA));
-        }
-        String url = GalleryCapturePolicy.shareUrl(gallery.host(), saved.shortCode());
-        // Plain text for everyone; Java additionally gets a click (Bedrock cannot open chat links).
-        Component link = Component.text(BuildBattles.message(player, "bb.gallery.link", url), NamedTextColor.GOLD);
-        if (!BedrockFormSupport.isBedrock(player)) link = link.clickEvent(ClickEvent.openUrl("https://" + url));
-        player.sendMessage(link);
-        player.sendMessage(Component.text(BuildBattles.message(player, "bb.gallery.likes_hint"),
-                NamedTextColor.GRAY));
     }
 
     @Override public void removePlayer(CookiePlayer player) { removePlayer(player, "left_game"); }

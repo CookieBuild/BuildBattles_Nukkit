@@ -13,7 +13,7 @@ class WaitingMessagesTest {
     void keepsTheSharedEnglishWaitingVocabularyAndTemporaryAreaLabel() {
         ResourceBundle bundle = ResourceBundle.getBundle("buildbattles_messages", Locale.ENGLISH);
 
-        assertEquals("WAITING LOBBY", bundle.getString("bb.waiting.title"));
+        assertEquals("Build Battle", bundle.getString("bb.waiting.title"));
         // A lone builder starts after 15 s: the phase is "getting ready", not "waiting for players".
         assertEquals("Getting ready", bundle.getString("bb.phase.waiting"));
         assertTrue(bundle.getString("bb.waiting.players").startsWith("Waiting for players"));

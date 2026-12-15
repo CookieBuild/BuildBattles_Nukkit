@@ -31,6 +31,14 @@ public final class GalleryCapturePolicy {
     private GalleryCapturePolicy() {
     }
 
+    public enum Result { SMALL, FAILED, PRIVATE, PUBLIC }
+
+    public static Result result(int blocks, boolean saved, boolean published) {
+        if (blocks >= 0 && !eligible(blocks)) return Result.SMALL;
+        if (blocks < 0 || !saved) return Result.FAILED;
+        return published ? Result.PUBLIC : Result.PRIVATE;
+    }
+
     public static boolean eligible(int builtBlocks) {
         return builtBlocks >= MIN_BUILT_BLOCKS;
     }

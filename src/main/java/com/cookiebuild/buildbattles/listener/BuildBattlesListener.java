@@ -226,6 +226,8 @@ public final class BuildBattlesListener implements Listener {
         BuildBattlesGame worldGame = BuildBattles.findWorldGame(event.getPlayer().getWorld());
         if (worldGame == null) return;
         String command = event.getMessage().substring(1).split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        if (game == worldGame && game.getPhase() == BuildPhase.WAITING
+                && event.getMessage().matches("(?i)^/(?:quickplay|play)\\s+cancel\\s*$")) return;
         if (game != worldGame || command.contains(":") || !ALLOWED_COMMANDS.contains(command)) {
             event.setCancelled(true);
             event.getPlayer().sendMessage(BuildBattles.message(event.getPlayer(), "bb.command.blocked"));

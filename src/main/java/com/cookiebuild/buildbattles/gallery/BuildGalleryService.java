@@ -37,6 +37,14 @@ public final class BuildGalleryService {
     private final PostgresBuildGalleryRepository repository = new PostgresBuildGalleryRepository();
     private final Set<String> warnings = ConcurrentHashMap.newKeySet();
     private final NamespacedKey likeTotalKey;
+    // Queue settings and inserts in player-request order without blocking the game thread.
+    private final ConcurrentHashMap<UUID, CompletableFuture<Void>> writes = new ConcurrentHashMap<>();
+    private final Set<UUID> unknownAtStart = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<UUID, Boolean> preferences = new ConcurrentHashMap<>();
+    private final Set<UUID> hideNow = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<UUID, Long> changes = new ConcurrentHashMap<>();
+    private long revision;
+
     private volatile Instant disabledUntil = Instant.EPOCH;
 
     /** One plot read from the world; {@code builtBlocks} counts non-air blocks above the floor. */
@@ -105,7 +113,7 @@ public final class BuildGalleryService {
      * @return the plot when it was captured synchronously, else null
      */
     public CapturedPlot captureWhenLoaded(World world, PlotBounds bounds, UUID owner,
-            Consumer<CapturedPlot> onCaptured) {
+            Consumer<CapturedPlot> onCaptured, Runnable onFailure) {
         List<long[]> chunks = new ArrayList<>();
         boolean loaded = true;
         for (int chunkX = bounds.captureMinX() >> 4;
@@ -125,28 +133,38 @@ public final class BuildGalleryService {
                 .map(chunk -> world.getChunkAtAsync((int) chunk[0], (int) chunk[1], false))
                 .toArray(CompletableFuture[]::new);
         CompletableFuture.allOf(loads).whenComplete((ignored, error) -> runOnServerThread(() -> {
-            if (error != null) {
-                warnOnce("chunk-load", "Gallery capture skipped: plot chunks could not be loaded: "
-                        + PostgresBuildGalleryRepository.rootMessage(error));
+            if (error != null || Bukkit.getWorld(world.getKey()) != world
+                    || loads.length == 0 || java.util.Arrays.stream(loads).anyMatch(load -> load.getNow(null) == null)) {
+                warnOnce("chunk-load", "Gallery capture skipped: plot chunks unavailable");
+                onFailure.run();
                 return;
             }
-            if (Bukkit.getWorld(world.getKey()) == null) return; // arena already unloaded
-            onCaptured.accept(capture(world, bounds, owner));
+            try {
+                onCaptured.accept(capture(world, bounds, owner));
+            } catch (RuntimeException failure) {
+                handleFailure("capture-blocks", failure);
+                onFailure.run();
+            }
         }));
         return null;
     }
 
     /** Compresses and inserts asynchronously; {@code onSaved} runs on the server thread. */
     public void submit(CapturedPlot plot, MatchContext context, Integer placement,
-            Consumer<PostgresBuildGalleryRepository.Inserted> onSaved) {
-        if (plot == null || !plot.eligible() || !enabled() || paused()) return;
-        runAsync(() -> {
+            Consumer<PostgresBuildGalleryRepository.Inserted> onSaved, Runnable onFailure) {
+        if (plot == null || !plot.eligible() || !enabled() || paused()) {
+            onFailure.run();
+            return;
+        }
+        long version = revision(plot.playerId());
+        boolean forcePrivate = hidden(plot.playerId()) || unknownAtStart.contains(plot.playerId());
+        serial(plot.playerId(), () -> {
             try {
-                if (paused()) return;
                 byte[] data = plot.payload().gzip();
                 if (data.length > BuildPayload.MAX_COMPRESSED_BYTES) {
                     warnOnce("too-large", "Gallery capture skipped: payload of " + data.length
                             + " bytes exceeds " + BuildPayload.MAX_COMPRESSED_BYTES);
+                    runOnServerThread(onFailure);
                     return;
                 }
                 PostgresBuildGalleryRepository.Inserted inserted = repository.insert(
@@ -155,47 +173,116 @@ public final class BuildGalleryService {
                                 GalleryCapturePolicy.placement(context.outcome(), placement), context.builders(),
                                 plot.blockCount(), plot.payload().sizeX(), plot.payload().sizeY(),
                                 plot.payload().sizeZ(), data),
-                        ShortCodes::next);
-                plugin.getLogger().info("Gallery build saved: code=" + inserted.shortCode()
-                        + " status=" + inserted.status() + " placed_blocks=" + plot.blockCount()
-                        + " bytes=" + data.length);
-                runOnServerThread(() -> onSaved.accept(inserted));
+                        ShortCodes::next, forcePrivate || hidden(plot.playerId()));
+                plugin.getLogger().info("Gallery build saved: status=" + inserted.status()
+                        + " placed_blocks=" + plot.blockCount() + " bytes=" + data.length);
+                runOnServerThread(() -> {
+                    // A more recent opt-out supersedes an already committed public insert.
+                    if (inserted.published() && (version != revision(plot.playerId()) || hidden(plot.playerId()))) {
+                        onSaved.accept(new PostgresBuildGalleryRepository.Inserted(inserted.id(), null,
+                                GalleryCapturePolicy.STATUS_PRIVATE));
+                    } else onSaved.accept(inserted);
+                });
             } catch (RuntimeException error) {
                 handleFailure("capture", error);
+                runOnServerThread(onFailure);
             }
         });
     }
 
     /** {@code /bb galerie on|off}; {@code onDone} runs on the server thread. */
     public void setOptOut(UUID playerId, boolean optOut, Consumer<OptOutResult> onDone) {
-        runAsync(() -> {
+        long version = ++revision;
+        changes.put(playerId, version);
+        if (optOut) {
+            hideNow.add(playerId);
+            preferences.put(playerId, true);
+        }
+        serial(playerId, () -> {
             OptOutResult result;
             try {
-                int hidden = repository.setOptOut(playerId, optOut);
-                plugin.getLogger().info("Gallery opt-out updated: player=" + playerId + " opt_out=" + optOut
-                        + " builds_made_private=" + hidden);
+                repository.setOptOut(playerId, optOut);
+                if (version == revision(playerId)) {
+                    preferences.put(playerId, optOut);
+                    unknownAtStart.remove(playerId);
+                    hideNow.remove(playerId);
+                }
                 result = OptOutResult.SAVED;
             } catch (RuntimeException error) {
                 handleFailure("opt-out", error);
                 result = OptOutResult.UNAVAILABLE;
             }
             OptOutResult done = result;
-            runOnServerThread(() -> onDone.accept(done));
+            runOnServerThread(() -> {
+                if (version == revision(playerId)) onDone.accept(done);
+            });
         });
     }
 
-    /** Current choice: true = opted out; null when the gallery tables are unavailable. */
+    private long revision(UUID id) { return changes.getOrDefault(id, 0L); }
+
+    public boolean hidden(UUID id) { return hideNow.contains(id); }
+
+    /** The first visible choice must precede editing, including an instant late join.
+     * With no confirmed setting this particular build stays private until explicit opt-in. */
+    public boolean beginBuild(UUID playerId) {
+        Boolean optedOut = preferences.get(playerId);
+        if (optedOut == null) unknownAtStart.add(playerId);
+        else unknownAtStart.remove(playerId);
+        return optedOut == null || optedOut || hidden(playerId);
+    }
+
+    public void forget(UUID id) {
+        preferences.remove(id);
+        // Retain a failed privacy request until a later successful explicit choice.
+        if (!writes.containsKey(id) && !hidden(id)) changes.remove(id);
+    }
+
+    /** Absent settings are private. Null means the database could not be checked. */
     public void readOptOut(UUID playerId, Consumer<Boolean> onDone) {
-        runAsync(() -> {
-            Boolean optOut;
+        long version = revision(playerId);
+        serial(playerId, () -> {
+            Boolean result;
             try {
-                optOut = repository.optOut(playerId).orElse(false);
+                result = hidden(playerId) || repository.optOut(playerId).orElse(true);
             } catch (RuntimeException error) {
                 handleFailure("opt-out-read", error);
-                optOut = null;
+                result = null;
             }
-            Boolean done = optOut;
-            runOnServerThread(() -> onDone.accept(done));
+            Boolean done = result;
+            runOnServerThread(() -> {
+                if (version == revision(playerId)) {
+                    if (done != null && Bukkit.getPlayer(playerId) != null) preferences.put(playerId, done);
+                    onDone.accept(done);
+                }
+            });
+        });
+    }
+
+    public void recent(UUID playerId, Consumer<List<PostgresBuildGalleryRepository.Recent>> onDone) {
+        long version = revision(playerId);
+        serial(playerId, () -> {
+            try {
+                var builds = repository.recent(playerId);
+                runOnServerThread(() -> {
+                    if (version == revision(playerId)) onDone.accept(builds);
+                });
+            } catch (RuntimeException failure) {
+                handleFailure("recent", failure);
+                runOnServerThread(() -> onDone.accept(null));
+            }
+        });
+    }
+
+    private void serial(UUID playerId, Runnable work) {
+        CompletableFuture<Void> next = writes.compute(playerId, (key, previous) -> {
+            CompletableFuture<Void> ready = previous == null ? CompletableFuture.completedFuture(null)
+                    : previous.handle((ignored, error) -> null);
+            return ready.thenRunAsync(work, task -> Bukkit.getScheduler().runTaskAsynchronously(plugin, task));
+        });
+        next.whenComplete((ignored, error) -> {
+            writes.remove(playerId, next);
+            if (error != null) warnOnce("gallery-worker", "Gallery task failed: " + error.getClass().getName());
         });
     }
 
