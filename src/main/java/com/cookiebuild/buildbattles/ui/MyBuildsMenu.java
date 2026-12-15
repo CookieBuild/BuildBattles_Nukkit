@@ -72,7 +72,7 @@ public final class MyBuildsMenu implements Listener {
                     : GalleryCapturePolicy.shareUrl(host, build.code());
             String visibility = message(player, build.code() == null ? "bb.gallery.private"
                     : unconfirmed ? "bb.gallery.unconfirmed" : "bb.gallery.public");
-            buttons.add(new Button(10 + buttons.size(), Action.VIEW, build.themeName(),
+            buttons.add(new Button(10 + buttons.size(), Action.VIEW, BuildBattles.themeName(player, build.themeName()),
                     message(player, "bb.gallery.detail", build.blocks(), visibility), url));
         }
         buttons.add(new Button(20, Action.PRIVATE, message(player, "bb.gallery.choose_private"), notice, null));
