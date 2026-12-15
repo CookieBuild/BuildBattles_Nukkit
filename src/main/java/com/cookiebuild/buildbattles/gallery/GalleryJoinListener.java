@@ -15,7 +15,7 @@ import com.cookiebuild.buildbattles.BuildBattles;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 
-/** On join: plain-text notice of likes received since the last notice (Bedrock-safe). */
+/** Plain-text receipts and new likes on join, including for Bedrock players. */
 public final class GalleryJoinListener implements Listener {
     /** After the welcome and login-calendar messages, so the notice is not lost in the burst. */
     private static final long NOTICE_DELAY_TICKS = 20L * 12L;
@@ -35,8 +35,22 @@ public final class GalleryJoinListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
-        UUID playerId = event.getPlayer().getUniqueId();
+        Player joining = event.getPlayer();
+        UUID playerId = joining.getUniqueId();
         if (gallery.enabled()) gallery.readOptOut(playerId, ignored -> { });
+        // Wait for the welcome messages. A short reconnect which ends before this
+        // point must leave all receipts for the next successful join.
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            Player online = Bukkit.getPlayer(playerId);
+            if (online != joining || !online.isOnline()) return;
+            for (var notice : gallery.takeNotices(playerId)) {
+                int minimum = GalleryCapturePolicy.MIN_BUILT_BLOCKS;
+                String message = BuildBattles.message(online, notice.key(),
+                        notice.blocks(), minimum, minimum - notice.blocks());
+                online.sendMessage(Component.text(message, notice.key().equals("bb.gallery.failed")
+                        ? NamedTextColor.RED : NamedTextColor.GRAY));
+            }
+        }, 40L);
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
             Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) return;

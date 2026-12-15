@@ -37,6 +37,7 @@ public final class BuildGalleryService {
     private final PostgresBuildGalleryRepository repository = new PostgresBuildGalleryRepository();
     private final Set<String> warnings = ConcurrentHashMap.newKeySet();
     private final NamespacedKey likeTotalKey;
+    private final GalleryReceipts receipts = new GalleryReceipts();
     // Queue settings and inserts in player-request order without blocking the game thread.
     private final ConcurrentHashMap<UUID, CompletableFuture<Void>> writes = new ConcurrentHashMap<>();
     private final Set<UUID> unknownAtStart = ConcurrentHashMap.newKeySet();
@@ -69,6 +70,15 @@ public final class BuildGalleryService {
     public BuildGalleryService(JavaPlugin plugin) {
         this.plugin = plugin;
         this.likeTotalKey = new NamespacedKey(plugin, "gallery_like_total");
+    }
+
+    /** The result is already accounted for. Only delivery is postponed. */
+    public void deferNotice(UUID owner, GalleryCapturePolicy.Result result, int blocks) {
+        receipts.defer(owner, result, blocks, System.nanoTime());
+    }
+
+    java.util.List<GalleryReceipts.Notice> takeNotices(UUID owner) {
+        return receipts.take(owner, System.nanoTime());
     }
 
     public String host() {

@@ -84,6 +84,13 @@ class BuildBattlesSoloFlowContractTest {
         assertFalse(ending.contains("bb.solo.gallery_message"), "the publish notice waits for the stored row");
         String announce = section(source, "private void announceGalleryBuild");
         assertTrue(announce.contains("galleryNotified.add(owner)"));
+        assertTrue(announce.contains("gallery.deferNotice(owner, status, blocks)"));
+        for (Locale locale : SHIPPED) {
+            var text = bundle(locale).getString("bb.gallery.saved_return");
+            assertFalse(text.isBlank());
+            assertFalse(text.contains("{"), "A delayed confirmation must not interpolate a public URL");
+            assertTrue(text.contains(bundle(locale).getString("bb.gallery.mine")));
+        }
         assertTrue(announce.indexOf("saved.published()") < announce.indexOf("bb.gallery.link"));
         assertTrue(announce.indexOf("case PUBLIC") < announce.indexOf("bb.gallery.link"));
     }

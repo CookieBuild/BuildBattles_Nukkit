@@ -1340,7 +1340,10 @@ public final class BuildBattlesGame extends Game implements ReconnectableGame {
         FunnelTelemetry.record(owner, FunnelTelemetry.Event.BB_GALLERY_RESULT,
                 "status=" + status.name().toLowerCase(java.util.Locale.ROOT) + " blocks=" + blocks);
         Player player = Bukkit.getPlayer(owner);
-        if (player == null || !player.isOnline()) return;
+        if (player == null || !player.isOnline()) {
+            gallery.deferNotice(owner, status, blocks);
+            return;
+        }
         switch (status) {
             case FAILED -> player.sendMessage(Component.text(
                     BuildBattles.message(player, "bb.gallery.failed"), NamedTextColor.RED));
