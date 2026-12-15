@@ -219,7 +219,7 @@ public final class BuildGalleryService {
         });
     }
 
-    private long revision(UUID id) { return changes.getOrDefault(id, 0L); }
+    public long revision(UUID id) { return changes.getOrDefault(id, 0L); }
 
     public boolean hidden(UUID id) { return hideNow.contains(id); }
 
@@ -259,13 +259,17 @@ public final class BuildGalleryService {
         });
     }
 
-    public void recent(UUID playerId, Consumer<List<PostgresBuildGalleryRepository.Recent>> onDone) {
+    public void recent(UUID playerId, Consumer<PostgresBuildGalleryRepository.OwnerPage> onDone) {
         long version = revision(playerId);
         serial(playerId, () -> {
             try {
-                var builds = repository.recent(playerId);
+                var page = repository.recent(playerId);
                 runOnServerThread(() -> {
-                    if (version == revision(playerId)) onDone.accept(builds);
+                    if (version != revision(playerId)) return;
+                    if (!hidden(playerId) && Bukkit.getPlayer(playerId) != null) {
+                        preferences.put(playerId, page.privateByDefault());
+                    }
+                    onDone.accept(page);
                 });
             } catch (RuntimeException failure) {
                 handleFailure("recent", failure);

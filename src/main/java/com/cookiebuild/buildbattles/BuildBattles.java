@@ -28,6 +28,7 @@ import com.cookiebuild.buildbattles.gallery.BuildGalleryService;
 import com.cookiebuild.buildbattles.gallery.GalleryCapturePolicy;
 import com.cookiebuild.buildbattles.gallery.GalleryJoinListener;
 import com.cookiebuild.buildbattles.ui.BuildBattlesBedrockForms;
+import com.cookiebuild.buildbattles.ui.MyBuildsMenu;
 import net.kyori.adventure.text.event.ClickEvent;
 import com.cookiebuild.cookiedough.ui.BedrockFormSupport;
 import com.cookiebuild.buildbattles.map.MapManager;
@@ -67,6 +68,7 @@ public final class BuildBattles extends JavaPlugin {
     private NamespacedKey entityCategoryKey;
     private StandbyArenaService<MapManager.PreparedMap, BuildBattlesGame> arenas;
     private BuildGalleryService gallery;
+    private MyBuildsMenu myBuilds;
     private boolean shuttingDown;
 
     public static BuildBattles getInstance() { return instance; }
@@ -148,6 +150,8 @@ public final class BuildBattles extends JavaPlugin {
                         .anyMatch(game -> game.getState() == GameState.OPEN),
                 GameManager::addGame, BuildBattlesGame::shutdown, getLogger(), true);
         gallery = new BuildGalleryService(this);
+        myBuilds = new MyBuildsMenu(this, gallery, this::changeVisibility);
+        getServer().getPluginManager().registerEvents(myBuilds, this);
         getServer().getPluginManager().registerEvents(new com.cookiebuild.buildbattles.listener.BuildBattlesListener(), this);
         getServer().getPluginManager().registerEvents(new GalleryJoinListener(this, gallery), this);
         registerCommands();
@@ -326,32 +330,6 @@ public final class BuildBattles extends JavaPlugin {
         player.sendMessage(prompt);
     }
 
-    private void showRecent(Player player) {
-        UUID id = player.getUniqueId();
-        gallery.recent(id, builds -> {
-            if (!player.isOnline()) return;
-            if (builds == null) {
-                player.sendMessage(message(player, "bb.gallery.unavailable"));
-                return;
-            }
-            String title = message(player, builds.isEmpty() ? "bb.gallery.empty" : "bb.gallery.recent");
-            player.sendMessage(Component.text(title, NamedTextColor.GOLD));
-            for (var build : builds) {
-                Component line = Component.text(build.themeName() + " · " + build.blocks() + " · ", NamedTextColor.GRAY);
-                if (build.code() == null || gallery.hidden(id)) {
-                    line = line.append(Component.text(message(player, "bb.gallery.private"), NamedTextColor.YELLOW));
-                } else {
-                    String url = GalleryCapturePolicy.shareUrl(gallery.host(), build.code());
-                    Component link = Component.text(url, NamedTextColor.AQUA);
-                    if (!BedrockFormSupport.isBedrock(player)) link = link.clickEvent(ClickEvent.openUrl("https://" + url));
-                    line = line.append(link);
-                }
-                player.sendMessage(line);
-            }
-            player.sendMessage(Component.text(message(player, "bb.gallery.usage"), NamedTextColor.GRAY));
-        });
-    }
-
     private void handleGalleryCommand(Player player, String[] args) {
         if (args.length < 2) {
             gallery.readOptOut(player.getUniqueId(), optedOut -> {
@@ -362,7 +340,7 @@ public final class BuildBattles extends JavaPlugin {
             return;
         }
         if ("list".equalsIgnoreCase(args[1]) || "mes".equalsIgnoreCase(args[1])) {
-            showRecent(player);
+            myBuilds.open(player);
             return;
         }
         String choice = args[1].toLowerCase(Locale.ROOT);

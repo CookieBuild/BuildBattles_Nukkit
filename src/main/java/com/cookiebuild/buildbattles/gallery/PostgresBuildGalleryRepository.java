@@ -35,20 +35,33 @@ public final class PostgresBuildGalleryRepository {
     /** Public code is never fetched for a private or moderated build. */
     public record Recent(String themeName, int blocks, String code) { }
 
-    public java.util.List<Recent> recent(UUID playerId) {
+    public record OwnerPage(boolean privateByDefault, java.util.List<Recent> builds) {
+        public OwnerPage { builds = java.util.List.copyOf(builds); }
+    }
+
+    /** Read preferences and history at the same SQL snapshot, including accounts with no builds. */
+    public OwnerPage recent(UUID playerId) {
         return SqlTransactionExecutor.inTransaction(connection -> {
             try (PreparedStatement query = connection.prepareStatement("""
-                    select theme_name, block_count,
-                           case when status = 'published' then short_code end
-                      from buildbattle_builds
-                     where player_id = ? and status in ('published', 'private')
-                     order by created_at desc, id desc limit 5
+                    select coalesce(s.gallery_opt_out, true), b.theme_name, b.block_count,
+                           case when b.status = 'published' then b.short_code end, b.id
+                      from (select cast(? as uuid) as player_id) owner_page
+                      left join buildbattle_gallery_settings s using (player_id)
+                      left join buildbattle_builds b on b.player_id = owner_page.player_id
+                           and b.status in ('published', 'private')
+                     order by b.created_at desc, b.id desc limit 5
                     """)) {
                 query.setObject(1, playerId);
                 try (ResultSet rows = query.executeQuery()) {
+                    boolean privateByDefault = true;
                     var items = new java.util.ArrayList<Recent>();
-                    while (rows.next()) items.add(new Recent(rows.getString(1), rows.getInt(2), rows.getString(3)));
-                    return java.util.List.copyOf(items);
+                    while (rows.next()) {
+                        privateByDefault = rows.getBoolean(1);
+                        if (rows.getObject(5) != null) {
+                            items.add(new Recent(rows.getString(2), rows.getInt(3), rows.getString(4)));
+                        }
+                    }
+                    return new OwnerPage(privateByDefault, items);
                 }
             }
         });
